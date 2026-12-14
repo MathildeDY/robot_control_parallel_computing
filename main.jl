@@ -1,13 +1,17 @@
-using Optim
-using LinearAlgebra
+using Distributed
+addprocs(2) # Ajoute 2 coeurs
+
+@everywhere using Optim
+@everywhere using LinearAlgebra
 using JuMP
 using Ipopt
 using Statistics
+
 using SharedArrays
 
  #connexion avec VREP
 PATHCSIM="P:\\MEA5\\Modelisation_PF\\TP2_cmd_parallele";
-include("P:\\MEA5\\Modelisation_PF\\TP2_cmd_parallele\\lib-robotique.jl")
+@everywhere include("P:\\MEA5\\Modelisation_PF\\TP2_cmd_parallele\\lib-robotique.jl")
 include("P:\\MEA5\\Modelisation_PF\\TP2_cmd_parallele\\Lib-CSim.jl")
 
 global clientID=startsimulation(simx_opmode_oneshot) # On lance une instance de connexion avec VREP
@@ -28,11 +32,13 @@ end
 T7=zeros(4,4);
 init_pos()
 
-global rob=CreateRobotKukaLwr();
+@everywhere global rob=CreateRobotKukaLwr();
 
 theta0=[ 0.3029154865368176, -0.17458272378848924, -0.15937731710095704, -1.3445489843065805, -0.02554540781307999, 0.3003238577461068, 0.0];
-global Pos_init=[-0.3668,-0.0379,0.8634];
-global Pref=[0.15,-0.0379,0.5];
+@everywhere global Pos_init=[-0.3668,-0.0379,0.8634];
+#global Pref=[0.0,-0.0379,0.5]; #a) Position atteignable
+#global Pref=[2.0,0.0,0.0]; #b) Position inatteignable
+@everywhere global Pref=[0.15,-0.0379,0.5]; # Calcul trajectoire
 thetamin=[-1.2, -1.2, -1.2, -1.2, -1.2, -1.2, -1.2];
 thetamax=[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 
@@ -43,18 +49,11 @@ function f(x)
     return norm(Pref - pos)^2
 end
 
-# MGI et envoi au robot
-function f_mgi(x, pos_ref)
-    T = MGD(x, rob)
-    pos = T[1:3, 4]
-    return norm(pos_ref - pos)^2
-end
-
 # Clipper theta0 strictement à l'intérieur des bornes
 epsilon = 0.01  # marge par rapport aux bornes
 theta0_clipped = clamp.(theta0, thetamin .+ epsilon, thetamax .- epsilon)
 
-#@time results = optimize(f_mgi, theta0, LBFGS())
+#@time results = optimize(f, theta0, LBFGS())
 @time results=optimize(f,thetamin, thetamax, theta0_clipped, IPNewton() )
 
 global theta=Optim.minimizer(results)
@@ -118,67 +117,144 @@ pb = (Pref[1],     Pref[3])      # ( 0.15,   0.5)
 @time c_opt = trajectory_optimization(pa, pb, (-0.15, 0.5), 0.15, (0.0, 0.0), 0.2)
 
 # Points du chemin
-global N = 200
-global x_path = collect(range(Pos_init[1], Pref[1], length=N))
+@everywhere global N = 200
+@everywhere global x_path = collect(range(Pos_init[1], Pref[1], length=N))
 global poly5(c, x) = c[1] + c[2]*x + c[3]*x^2 + c[4]*x^3 + c[5]*x^4 + c[6]*x^5
 global z_path_tmp = [poly5(c_opt, x) for x in x_path]
-global z_path = z_path_tmp
+@everywhere global z_path = $z_path_tmp
 
-global epsilon = 0.01
-global theta_courant = (clamp.(theta0, thetamin .+ epsilon, thetamax .- epsilon))
+# MGI et envoi au robot
+@everywhere function f_mgi(x, pos_ref)
+    T = MGD(x, rob)
+    pos = T[1:3, 4]
+    return norm(pos_ref - pos)^2
+end
+
+@everywhere global epsilon = 0.01
+@everywhere global theta_courant = $(clamp.(theta0, thetamin .+ epsilon, thetamax .- epsilon))
 
 # Limites réelles du Kuka (tableau DH annexe) pour réduire l'erreur de pos sur Coppelia
-global thetamin_reel = [-170, -120, -170, -120, -170, -120, -170] .* π/180
-global thetamax_reel = [ 170,  120,  170,  120,  170,  120,  170] .* π/180
+@everywhere global thetamin_reel = [-170, -120, -170, -120, -170, -120, -170] .* π/180
+@everywhere global thetamax_reel = [ 170,  120,  170,  120,  170,  120,  170] .* π/180
 
-# Affichage tracé évitement
-# using Plots
+## Partie 3 : Calcul parallele
+global temps = 0.0;
+global dt = 0.1;
 
-# theta_circ = range(0, 2π, length=100)
+# Périodes d'échantillonnage
+@everywhere global dt_MGI = 0.05
+global dt_envoi = 0.02
+@everywhere global dt_chemin = 0.2
 
-# # Cercles obstacles
-x_obs1 = -0.15 .+ 0.15 .* cos.(theta_circ)
-z_obs1 =  0.5  .+ 0.15 .* sin.(theta_circ)
-x_obs2 =  0.0  .+ 0.2  .* cos.(theta_circ)
-z_obs2 =  0.0  .+ 0.2  .* sin.(theta_circ)
+# Indices des points de la trajectoire
+global i_MGI = 1
+global i_envoi = 0
+@everywhere global indice_chemin = 1
 
-plot(x_path, z_path,
-    label="Trajectoire", color=:blue, linewidth=2,
-    xlabel="x(m)", ylabel="z(m)",
-    title="Chemin évitant 2 obstacles",
-    legend=:topright)
+@everywhere global n_MGI = 0 # remplace nouvelle_commande = false
 
-# Points départ/arrivée
-scatter!([Pos_init[1], Pref[1]], [Pos_init[3], Pref[3]],
-    label="Points départ/arrivée", color=:red, markersize=8)
+# Tableaux pour comparaison des temps d'éxecution mono et multi coeurs
+@everywhere global durees_MGI    = Float64[]
+global durees_envoi  = Float64[]
+@everywhere global durees_chemin = Float64[]
 
-# Centres des obstacles
-scatter!([-0.15, 0.0], [0.5, 0.0],
-    label="Centre du cercle", color=:green, markersize=8)
+# Fonctions pour récupération valeurs dans les coeurs
+@everywhere get_Pref()   = Pref                  
+@everywhere get_theta()  = (theta_courant, n_MGI)
+@everywhere get_indice() = indice_chemin          
+@everywhere get_durees_MGI()    = durees_MGI
+@everywhere get_durees_chemin() = durees_chemin
 
-# Obstacles
-plot!(x_obs1, z_obs1, label="Obstacle 1", color=:orange, linestyle=:dash)
-plot!(x_obs2, z_obs2, label="Obstacle 2", color=:red,    linestyle=:dash)
+@everywhere function MGI_Loop_Once(::Timer)
+    debut = time()
 
-println("\n=== Envoi du chemin au robot ===")
-for i in 1:N
-    # On utilise directement les points du chemin déjà calculés
-    pos_ref = [x_path[i], Pos_init[2], z_path[i]]
+    pos_ref = remotecall_fetch(get_Pref, 2)
+    # Calcul du MGI pour atteindre cette position
+    res = optimize(x -> f_mgi(x, pos_ref),thetamin_reel,thetamax_reel,
+        clamp.(theta_courant, thetamin_reel .+ epsilon,
+                  thetamax_reel .- epsilon),
+        IPNewton())
 
-    res = optimize(x -> f_mgi(x, pos_ref),
-               thetamin_reel, thetamax_reel,
-               clamp.(theta_courant, thetamin_reel .+ epsilon, thetamax_reel .- epsilon),
-               IPNewton())
-
+    # Mise à jour de la configuration articulaire globale
     global theta_courant = Optim.minimizer(res)
+    global n_MGI += 1;
 
-    setjointposition(clientID, theta_courant, 7, 0, objectname_kuka)
-    sleep(0.1)
+    # Temps exe
+    push!(durees_MGI, time() - debut)
 
-    if i % 20 == 0
-        println("Point ", i, "/", N, " - pos = ", round.(pos_ref, digits=3))
+end
+
+global dernier_envoye = 0
+function Envoi_Loop_Once(::Timer)
+
+    theta, n = remotecall_fetch(get_theta, 3)
+
+    # On envoie uniquement si nouvelle data MGI
+    if n != dernier_envoye
+
+        debut = time()
+        # Envoi de la configuration articulaire à CoppeliaSim
+        setjointposition(clientID,theta,7,0,objectname_kuka)
+
+        global dernier_envoye = n
+        global i_envoi += 1
+
+        # Temps exe
+        push!(durees_envoi, time() - debut)
     end
 end
 
-println("Mouvement terminé !")
+@everywhere function Chemin_Loop_Once(::Timer)
+
+    # Vérification de la fin de la trajectoire
+    if indice_chemin > N
+        return
+    end
+
+    debut = time()
+
+    # Calcul de la position désirée à partir du chemin
+    global Pref = [x_path[indice_chemin],Pos_init[2],z_path[indice_chemin]]
+    # Passage au point suivant
+    global indice_chemin += 1
+
+    # Temps exe
+    push!(durees_chemin, time() - debut)
+end
+
+@everywhere function lancer_MGI()
+    global t_MGI = Timer(MGI_Loop_Once, 0, interval = dt_MGI); return nothing
+end
+@everywhere function lancer_chemin()
+    global t_chemin = Timer(Chemin_Loop_Once, 0, interval = dt_chemin); return nothing
+end
+@everywhere arreter_MGI()    = close(t_MGI)
+@everywhere arreter_chemin() = close(t_chemin)
+
+remotecall_fetch(lancer_chemin, 2)
+remotecall_fetch(lancer_MGI, 3)
+global t_envoi = Timer(Envoi_Loop_Once, 0, interval = dt_envoi)
+
+while remotecall_fetch(get_indice, 2) <= N
+    sleep(0.05)
+end
+sleep(dt_MGI + dt_envoi + 0.1)
+
+remotecall_fetch(arreter_chemin, 2)
+remotecall_fetch(arreter_MGI, 3)
+close(t_envoi)
+
+println("terminé")
+
+# Arrêt de CoppeliaSim
 stopsimulation(clientID, simx_opmode_oneshot)
+
+function afficher_temps(nom, d)
+    println(rpad(nom, 8), ": ", length(d), " appels | moyenne = ",
+            round(1000*mean(d), digits=2), " ms | max = ",
+            round(1000*maximum(d), digits=2), " ms")
+end
+
+afficher_temps("MGI",    remotecall_fetch(get_durees_MGI, 3)[2:end])
+afficher_temps("Envoi",  durees_envoi)
+afficher_temps("Chemin", remotecall_fetch(get_durees_chemin, 2))
